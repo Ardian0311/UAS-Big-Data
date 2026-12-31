@@ -1,8 +1,20 @@
+import json
 import pickle
+import warnings
+import numpy as np
 import pandas as pd
+from pathlib import Path
+import sklearn
+import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
-import streamlit as st
+
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
 
 # ==============================================================
 # KONFIGURASI HALAMAN & GAYA ADAPTIF (DARK / LIGHT MODE)
@@ -98,6 +110,23 @@ footer {visibility: hidden;}
 )
 
 # ==============================================================
+# HELPER KOMPATIBILITAS VERSI STREAMLIT
+# ==============================================================
+def tampil_df(data_obj, **kwargs):
+    try:
+        st.dataframe(data_obj, width="stretch", **kwargs)
+    except TypeError:
+        st.dataframe(data_obj, use_container_width=True, **kwargs)
+
+
+def tampil_plot(fig_obj):
+    try:
+        st.plotly_chart(fig_obj, width="stretch")
+    except TypeError:
+        st.plotly_chart(fig_obj, use_container_width=True)
+
+
+# ==============================================================
 # KONSTANTA & LABEL BAHASA INDONESIA
 # ==============================================================
 NAMA = {
@@ -135,6 +164,25 @@ METRIK = {
 WARNA_MODEL = {"Random Forest": "#2E7D32", "XGBoost": "#1F4E78"}
 WARNA_RISIKO = {"Berisiko Tinggi": "#C62828", "Berisiko Rendah": "#2E7D32"}
 
+FITUR_LENGKAP = [
+    "gender",
+    "age",
+    "hypertension",
+    "heart_disease",
+    "smoking_history",
+    "bmi",
+    "HbA1c_level",
+    "blood_glucose_level",
+]
+FITUR_NON_LAB_DEFAULT = [
+    "gender",
+    "age",
+    "hypertension",
+    "heart_disease",
+    "smoking_history",
+    "bmi",
+]
+
 
 def saran_tindak_lanjut(pos_rf: bool, pos_xgb: bool, pakai_lab: bool) -> str:
     if pos_rf and pos_xgb:
@@ -159,19 +207,146 @@ def saran_tindak_lanjut(pos_rf: bool, pos_xgb: bool, pakai_lab: bool) -> str:
 
 
 # ==============================================================
-# PEMUATAN MODEL & DATA EVALUASI (.PKL)
+# FALLBACK LINTAS-VERSI (ANTI ERROR CINIT / PICKLE MISMATCH)
+# ==============================================================
+def _muat_csv_bersih():
+    df_raw = pd.read_csv("diabetes_prediction_dataset.csv")
+    df_clean = df_raw.drop_duplicates()
+    df_clean = df_clean[df_clean["gender"] != "Other"].reset_index(drop=True)
+    X = df_clean[FITUR_LENGKAP].copy()
+    y = df_clean["diabetes"].copy()
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.20, stratify=y, random_state=42
+    )
+    df_uji_clean = df_clean.loc[X_test.index].copy()
+    return df_clean, df_uji_clean, X_train, X_test, y_train, y_test
+
+
+def _latih_ulang_pipeline():
+    _, _, X_train, _, y_train, _ = _muat_csv_bersih()
+    num_full = ["age", "hypertension", "heart_disease", "bmi", "HbA1c_level", "blood_glucose_level"]
+    num_nl = ["age", "hypertension", "heart_disease", "bmi"]
+    cat_cols = ["gender", "smoking_history"]
+    scale_pos = float((y_train == 0).sum() / (y_train == 1).sum())
+
+    def buat_prep(n_cols):
+        return ColumnTransformer(
+            transformers=[
+                ("num", StandardScaler(), n_cols),
+                ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), cat_cols),
+            ],
+            remainder="drop",
+        )
+
+    rf_full = Pipeline([
+        ("prep", buat_prep(num_full)),
+        ("model", RandomForestClassifier(
+            n_estimators=200, max_depth=12, min_samples_leaf=20, min_samples_split=30,
+            max_features=0.5, class_weight="balanced", random_state=42, n_jobs=-1,
+        )),
+    ]).fit(X_train, y_train)
+
+    xgb_full = Pipeline([
+        ("prep", buat_prep(num_full)),
+        ("model", XGBClassifier(
+            n_estimators=250, max_depth=3, learning_rate=0.08, min_child_weight=5,
+            subsample=0.85, colsample_bytree=0.85, scale_pos_weight=scale_pos,
+            tree_method="hist", eval_metric="logloss", random_state=42, n_jobs=-1,
+        )),
+    ]).fit(X_train, y_train)
+
+    X_train_nl = X_train[FITUR_NON_LAB_DEFAULT]
+    rf_nl = Pipeline([
+        ("prep", buat_prep(num_nl)),
+        ("model", RandomForestClassifier(
+            n_estimators=200, max_depth=8, min_samples_leaf=5, min_samples_split=20,
+            max_features="log2", class_weight="balanced", random_state=42, n_jobs=-1,
+        )),
+    ]).fit(X_train_nl, y_train)
+
+    xgb_nl = Pipeline([
+        ("prep", buat_prep(num_nl)),
+        ("model", XGBClassifier(
+            n_estimators=200, max_depth=4, learning_rate=0.03, min_child_weight=8,
+            subsample=0.95, colsample_bytree=0.75, scale_pos_weight=scale_pos,
+            tree_method="hist", eval_metric="logloss", random_state=42, n_jobs=-1,
+        )),
+    ]).fit(X_train_nl, y_train)
+
+    return (
+        {"Random Forest": rf_full, "XGBoost": xgb_full},
+        {"Random Forest": rf_nl, "XGBoost": xgb_nl},
+    )
+
+
+def _rekonstruksi_eval_dari_json():
+    df_clean, df_uji_clean, _, _, _, _ = _muat_csv_bersih()
+    with open("eval_summary.json", "r", encoding="utf-8") as f_j:
+        meta = json.load(f_j)
+
+    hasil_rec = {}
+    for k, v in meta["hasil"].items():
+        hasil_rec[k] = {
+            "metrik": v["metrik"],
+            "cm": np.array(v["cm"], dtype=int),
+            "roc": {
+                "fpr": np.array(v["roc"]["fpr"], dtype=float),
+                "tpr": np.array(v["roc"]["tpr"], dtype=float),
+            },
+            "faktor": v["faktor"],
+        }
+
+    return {
+        "df": df_clean,
+        "df_uji": df_uji_clean,
+        "hasil": hasil_rec,
+        "mcnemar": meta["mcnemar"],
+        "threshold_df": pd.DataFrame(meta["threshold_df"]),
+        "best_thresh": meta["best_thresh"],
+        "sens_thresh": meta["sens_thresh"],
+        "best_thresh_nl": meta["best_thresh_nl"],
+        "sens_thresh_nl": meta["sens_thresh_nl"],
+        "skema_ambang_df": pd.DataFrame(meta["skema_ambang_df"]),
+        "ablation_df": pd.DataFrame(meta["ablation_df"]),
+        "fitur_non_lab": meta["fitur_non_lab"],
+    }
+
+
+# ==============================================================
+# PEMUATAN MODEL & DATA EVALUASI (.PKL DENGAN FALLBACK OTOMATIS)
 # ==============================================================
 @st.cache_resource(show_spinner="Memuat model Random Forest & XGBoost...")
 def muat_model():
-    with open("model.pkl", "rb") as f:
-        data_m = pickle.load(f)
-    if isinstance(data_m, dict) and "lengkap" in data_m:
-        return data_m["lengkap"], data_m.get("non_lab")
-    return data_m, None
+    # Hanya muat model.pkl jika versi scikit-learn sama persis (1.9.1) agar bebas
+    # InconsistentVersionWarning dan error Cython Tree.cinit() pada Python 3.14 / sklearn 1.10+
+    if sklearn.__version__ == "1.9.1" and Path("model.pkl").exists():
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                with open("model.pkl", "rb") as f:
+                    data_m = pickle.load(f)
+            m_full = data_m["lengkap"] if isinstance(data_m, dict) and "lengkap" in data_m else data_m
+            m_nl = data_m.get("non_lab") if isinstance(data_m, dict) else None
+            cek_row = pd.DataFrame([{
+                "gender": "Female", "age": 45.0, "hypertension": 0, "heart_disease": 0,
+                "smoking_history": "never", "bmi": 25.0, "HbA1c_level": 5.8, "blood_glucose_level": 140,
+            }])
+            _ = m_full["Random Forest"].predict_proba(cek_row)
+            _ = m_full["XGBoost"].predict_proba(cek_row)
+            return m_full, m_nl
+        except Exception:
+            pass
+    return _latih_ulang_pipeline()
 
 
 @st.cache_data(show_spinner="Memuat data & hasil evaluasi...")
 def muat_data():
+    # Utamakan eval_summary.json + CSV agar 100% bebas konflik versi pickle pandas/numpy di Python 3.14
+    if Path("eval_summary.json").exists() and Path("diabetes_prediction_dataset.csv").exists():
+        try:
+            return _rekonstruksi_eval_dari_json()
+        except Exception:
+            pass
     with open("eval_data.pkl", "rb") as f:
         return pickle.load(f)
 
@@ -180,7 +355,7 @@ try:
     models_lengkap, models_non_lab = muat_model()
     ev = muat_data()
 except Exception as err:
-    st.error(f"Gagal memuat file model/evaluasi (.pkl): {err}")
+    st.error(f"Gagal memuat file model/evaluasi: {err}")
     st.stop()
 
 df = ev["df"]
@@ -191,7 +366,7 @@ threshold_df = ev["threshold_df"]
 best_thresh = ev["best_thresh"]
 sens_thresh = ev.get("sens_thresh", {"Random Forest": 0.60, "XGBoost": 0.65})
 best_thresh_nl = ev.get("best_thresh_nl", {"Random Forest": 0.70, "XGBoost": 0.70})
-sens_thresh_nl = ev.get("sens_thresh_nl", {"Random Forest": 0.50, "XGBoost": 0.50})
+sens_thresh_nl = ev.get("sens_thresh_nl", {"Random Forest": 0.45, "XGBoost": 0.45})
 skema_ambang_df = ev.get("skema_ambang_df")
 ablation_df = ev["ablation_df"]
 fitur_non_lab = ev.get(
@@ -390,7 +565,7 @@ with t_pred:
             info_profil["HbA1c"] = f"{row['HbA1c_level']:.1f}%"
             info_profil["Gula Darah"] = f"{int(row['blood_glucose_level'])} mg/dL"
         st.caption("**Detail Profil Pasien Terpilih:**")
-        st.dataframe(pd.DataFrame([info_profil]), hide_index=True, width="stretch")
+        tampil_df(pd.DataFrame([info_profil]), hide_index=True)
     else:
         col_a, col_b = st.columns(2)
         with col_a:
@@ -526,7 +701,7 @@ with t_pred:
     if th_xgb != th_rf:
         fig_skor.add_hline(y=th_xgb, line_dash="dot", line_color="#1F4E78", annotation_text=f"Ambang XGB ({th_xgb:.2f})")
     fig_skor.update_layout(yaxis_range=[0, 1.08], height=340)
-    st.plotly_chart(fig_skor, width="stretch")
+    tampil_plot(fig_skor)
 
 # --------------------------------------------------------------
 # TAB 2: EKSPLORASI DATA & KORELASI
@@ -552,7 +727,7 @@ with t_data:
             title=f"Sebaran {NAMA.get(kol, kol)} (%)",
         ).update_yaxes(title="Persentase (%)")
         fig_dist.update_layout(height=420)
-        st.plotly_chart(fig_dist, width="stretch")
+        tampil_plot(fig_dist)
 
     with col_d2:
         num_cols = ["age", "hypertension", "heart_disease", "bmi", "HbA1c_level", "blood_glucose_level", "diabetes"]
@@ -566,10 +741,10 @@ with t_data:
             title="Matriks Korelasi Fitur Numerik & Target Diabetes",
         )
         fig_corr.update_layout(height=460)
-        st.plotly_chart(fig_corr, width="stretch")
+        tampil_plot(fig_corr)
 
     st.markdown("**Contoh 20 Data Pertama Setelah Cleansing:**")
-    st.dataframe(df.head(20).replace(ISI).rename(columns=NAMA), width="stretch")
+    tampil_df(df.head(20).replace(ISI).rename(columns=NAMA))
 
 # --------------------------------------------------------------
 # TAB 3: PERBANDINGAN, UJI MCNEMAR & ANALISIS AMBANG BATAS
@@ -581,7 +756,7 @@ with t_eval:
     )
 
     df_metrik = pd.DataFrame({n: h["metrik"] for n, h in hasil.items()})
-    st.dataframe(df_metrik.rename(index=METRIK).style.format("{:.4f}"), width="stretch")
+    tampil_df(df_metrik.rename(index=METRIK).style.format("{:.4f}"))
 
     pval = mcnemar["p_value"]
     ket_stat = (
@@ -598,10 +773,7 @@ with t_eval:
 
     if skema_ambang_df is not None:
         st.markdown("**Perbandingan 3 Mode Ambang pada Data Uji (Trade-off Precision vs Recall):**")
-        st.dataframe(
-            skema_ambang_df.set_index(["Model", "Mode Ambang"]).round(4).style.format("{:.4f}"),
-            width="stretch",
-        )
+        tampil_df(skema_ambang_df.set_index(["Model", "Mode Ambang"]).round(4).style.format("{:.4f}"))
 
     df_m_plot = (
         df_metrik.reset_index()
@@ -619,7 +791,7 @@ with t_eval:
         title="Perbandingan Metrik Evaluasi Model pada Data Uji",
     )
     fig_m.update_layout(yaxis_range=[0, 1.08], height=370)
-    st.plotly_chart(fig_m, width="stretch")
+    tampil_plot(fig_m)
 
     c_cm1, c_cm2 = st.columns(2)
     for kol_t, (nama_m, h), skala in zip([c_cm1, c_cm2], hasil.items(), ["Greens", "Blues"]):
@@ -633,7 +805,7 @@ with t_eval:
                 x=["Tidak Diabetes", "Diabetes"],
                 y=["Tidak Diabetes", "Diabetes"],
             )
-            st.plotly_chart(fig_cm, width="stretch")
+            tampil_plot(fig_cm)
 
     fig_roc = go.Figure()
     for nama_m, h in hasil.items():
@@ -656,7 +828,7 @@ with t_eval:
         yaxis_title="True Positive Rate (Penderita terdeteksi)",
         height=380,
     )
-    st.plotly_chart(fig_roc, width="stretch")
+    tampil_plot(fig_roc)
 
     st.divider()
     st.subheader("2. Kurva Threshold Tuning (Out-of-Fold CV Data Latih, 0.10 – 0.95)")
@@ -679,7 +851,7 @@ with t_eval:
             fig_th.add_vline(x=best_thresh[nama_m], line_dash="dash", line_color="green", annotation_text=f"F1 ({best_thresh[nama_m]:.2f})")
             fig_th.add_vline(x=sens_thresh[nama_m], line_dash="dot", line_color="orange", annotation_text=f"Sens ({sens_thresh[nama_m]:.2f})")
             fig_th.update_layout(yaxis_range=[0, 1.05], height=350)
-            st.plotly_chart(fig_th, width="stretch")
+            tampil_plot(fig_th)
 
 # --------------------------------------------------------------
 # TAB 4: ANALISIS FAKTOR DOMINAN & EKSPERIMEN TANPA FITUR LAB
@@ -698,17 +870,14 @@ with t_faktor:
         title="Pengaruh Tiap Fitur terhadap Performa Model",
     )
     fig_f.update_layout(height=420)
-    st.plotly_chart(fig_f, width="stretch")
+    tampil_plot(fig_f)
 
     st.divider()
     st.subheader("2. Eksperimen Tanpa Fitur Diagnostik (`HbA1c_level` & `blood_glucose_level`)")
     st.caption(
         "Membandingkan model lengkap (8 fitur) dengan model non-lab (6 fitur fisik & riwayat) pada Data Uji."
     )
-    st.dataframe(
-        ablation_df.set_index(["Model", "Skenario"]).round(4).style.format("{:.4f}"),
-        width="stretch",
-    )
+    tampil_df(ablation_df.set_index(["Model", "Skenario"]).round(4).style.format("{:.4f}"))
     fig_ab = px.bar(
         ablation_df.melt(
             id_vars=["Model", "Skenario"],
@@ -725,7 +894,7 @@ with t_faktor:
         title="Perbandingan Performa Lengkap (8 Fitur) vs Tanpa Lab (6 Fitur)",
     )
     fig_ab.update_layout(yaxis_range=[0, 1.08], height=390)
-    st.plotly_chart(fig_ab, width="stretch")
+    tampil_plot(fig_ab)
 
 # --------------------------------------------------------------
 # TAB 5: TAHAPAN PENELITIAN
